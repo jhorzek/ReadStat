@@ -110,6 +110,27 @@ static int sav_variable_segments(readstat_type_t type, size_t user_width) {
     return 1;
 }
 
+static int sav_name_is_free(const char *shortname, int n_segments,
+        ck_hash_table_t *table) {
+    if (ck_str_hash_lookup(shortname, table))
+        return 0;
+
+    if (n_segments > 1) {
+        sav_varnames_t tmp_varname;
+        char ghost_name[sizeof(tmp_varname.shortname)];
+        int k;
+        snprintf(tmp_varname.stem, sizeof(tmp_varname.stem), "%.5s", shortname);
+        for (k=1; k<n_segments; k++) {
+            size_t len = sav_format_ghost_variable_name(
+                    ghost_name, sizeof(ghost_name), &tmp_varname, k);
+            ghost_name[len] = '\0'; /* formatter does not null-terminate */
+            if (ck_str_hash_lookup(ghost_name, table))
+                return 0;
+        }
+    }
+    return 1;
+}
+
 static readstat_error_t sav_emit_header(readstat_writer_t *writer) {
     sav_file_header_record_t header = { { 0 } };
     readstat_error_t retval = READSTAT_OK;
@@ -1306,19 +1327,34 @@ static sav_varnames_t *sav_varnames_init(readstat_writer_t *writer) {
         const char *name = r_variable->name;
         char *shortname = varnames[i].shortname;
         char *stem = varnames[i].stem;
+        // We need to also check the ghost variables created for long strings:
+        int n_segments = sav_variable_segments(r_variable->type, r_variable->user_width);
+        char suffix = 'A';
         snprintf(shortname, sizeof(varnames[0].shortname), "%.8s", name);
         for (k=0; shortname[k]; k++) { // upcase
             shortname[k] = toupper(shortname[k]);
         }
-        if (ck_str_hash_lookup(shortname, table)) {
-            snprintf(shortname, sizeof(varnames[0].shortname), "V%d_A", ((unsigned int)i+1)%100000);
+        /* Checked for every variable: a unique root can still have a ghost
+         * segment name colliding with an already-reserved name. */
+        while (!sav_name_is_free(shortname, n_segments, table)) {
+            snprintf(shortname, sizeof(varnames[0].shortname), "V%d_%c",
+                    ((unsigned int)i+1)%100000, suffix++);
         }
         ck_str_hash_insert(shortname, r_variable, table);
 
         if (r_variable->user_width <= MAX_STRING_SIZE)
             continue;
-
-        snprintf(stem, sizeof(varnames[0].stem), "%.5s", shortname); // conflict resolution?
+        
+        snprintf(stem, sizeof(varnames[0].stem), "%.5s", shortname);
+        /* Now we have to reserve (1) the shortname and (2) all names of the ghost variables
+           to prevent overwriting the same variables again.*/
+        for (k=1; k<n_segments; k++) {
+            char ghost_name[sizeof(varnames[0].shortname)];
+            size_t len = sav_format_ghost_variable_name(
+                    ghost_name, sizeof(ghost_name), &varnames[i], k);
+            ghost_name[len] = '\0';
+            ck_str_hash_insert(ghost_name, r_variable, table);
+        }
     }
     ck_hash_table_free(table);
     return varnames;
